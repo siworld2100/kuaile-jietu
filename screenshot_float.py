@@ -130,7 +130,10 @@ _K32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 def acquire_single_instance() -> bool:
     """命名互斥体防止多开。返回 False 表示已有实例在运行。"""
-    _K32.CreateMutexW(None, False, APP_NAME + "_Mutex")
+    name = APP_NAME + "_Mutex"
+    if "--selftest" in sys.argv:      # 自检允许与正式实例并存
+        name += "_selftest"
+    _K32.CreateMutexW(None, False, name)
     return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
 
 
@@ -833,6 +836,7 @@ class FloatImage:
         resized = self.original.resize((w, h), Image.LANCZOS)
         self._photo = ImageTk.PhotoImage(resized)
         self.label.configure(image=self._photo, width=w, height=h)
+        self._img_w, self._img_h = w, h
 
     def _on_move_start(self, e):
         self._dx = e.x_root - self.top.winfo_x()
@@ -848,18 +852,49 @@ class FloatImage:
             factor = 1 / 1.1
         new_scale = min(MAX_SCALE, max(MIN_SCALE, self.scale * factor))
         if abs(new_scale - self.scale) < 1e-6:
-            return
+            return "break"
+
+        # 旧尺寸 / 新尺寸
+        old_w = max(1, int(self.original.width * self.scale))
+        old_h = max(1, int(self.original.height * self.scale))
+        new_w = max(1, int(self.original.width * new_scale))
+        new_h = max(1, int(self.original.height * new_scale))
+
+        # 以鼠标位置为锚点: 鼠标下的那个图像点, 缩放后仍停在鼠标处
+        wx, wy = self.top.winfo_x(), self.top.winfo_y()
+        ux = (e.x_root - wx) / float(old_w)
+        uy = (e.y_root - wy) / float(old_h)
+        new_x = int(round(e.x_root - ux * new_w))
+        new_y = int(round(e.y_root - uy * new_h))
+
+        # 先按新尺寸改窗口大小与位置, 再重绘图像, 突破原截图区域限制
         self.scale = new_scale
+        self.top.geometry(f"{new_w}x{new_h}+{new_x}+{new_y}")
         self._render()
+        return "break"
 
     def _on_menu(self, e):
         menu = tk.Menu(self.top, tearoff=0)
         menu.add_command(label="编辑此贴图", command=lambda: self.app.open_float_editor(self))
+        menu.add_command(label="恢复原始大小 (100%)",
+                         command=self._reset_zoom,
+                         state="normal" if abs(self.scale - 1.0) > 1e-6 else "disabled")
         menu.add_command(label="保存为 PNG...", command=self._save)
         menu.add_command(label="复制到剪贴板", command=self._copy)
         menu.add_separator()
         menu.add_command(label="关闭 (双击/Esc)", command=self.close)
         menu.tk_popup(e.x_root, e.y_root)
+
+    def _reset_zoom(self):
+        """缩放到 100%, 保持窗口中心不动。"""
+        if abs(self.scale - 1.0) < 1e-6:
+            return
+        cx = self.top.winfo_x() + self.top.winfo_width() // 2
+        cy = self.top.winfo_y() + self.top.winfo_height() // 2
+        w, h = self.original.width, self.original.height
+        self.scale = 1.0
+        self.top.geometry(f"{w}x{h}+{cx - w // 2}+{cy - h // 2}")
+        self._render()
 
     def _save(self):
         path = filedialog.asksaveasfilename(
@@ -1266,8 +1301,25 @@ class App:
     def _selftest_confirm(self):
         try:
             self.editor._confirm()
-            ok = bool(self._last_float and self._last_float.top.winfo_exists())
+            f = self._last_float
+            ok = bool(f and f.top.winfo_exists())
             _write_log(f"[selftest] float image alive: {ok}")
+            if ok:
+                f.top.update_idletasks()
+                w0 = f.top.winfo_width()
+                h0 = f.top.winfo_height()
+                # 模拟滚轮放大: 窗口必须真的变大, 而不是在原尺寸内缩放
+                class _E:
+                    num = 4
+                    delta = 120
+                    x_root = f.top.winfo_x() + 10
+                    y_root = f.top.winfo_y() + 10
+                for _ in range(3):
+                    f._on_zoom(_E())
+                f.top.update_idletasks()
+                w1, h1 = f.top.winfo_width(), f.top.winfo_height()
+                _write_log(f"[selftest] zoom {w0}x{h0} -> {w1}x{h1} "
+                           f"(broken out: {w1 > w0 and h1 > h0})")
         except Exception:
             _write_log("[selftest] EXC:\n" + traceback.format_exc())
         self.root.after(200, self.quit)
