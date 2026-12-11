@@ -2,5 +2,9 @@ __pycache__/
 *.pyc
 build/
 dist/
+dist_new/
 *.spec
 .workbuddy/
+.venv*/
+_ocr_test.png
+

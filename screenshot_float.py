@@ -4,7 +4,7 @@
 ====================================
 - Ctrl+Alt+A (可自定义) 框选截图: 8方向手柄调整选区 + 实时尺寸标签
 - 编辑器: 画笔/矩形/椭圆/箭头/文字 + 5色色板 + 撤销/清空, 完成后贴图悬浮
-- 悬浮贴图无边框置顶, 右键可「编辑此贴图」继续修改标注
+- 悬浮贴图无边框置顶, 右键可「编辑此贴图」继续修改标注, 可「提取文字」OCR
 - 系统托盘: 左键截图, 右键菜单(截图/设置/开机自启/退出)
 - 单实例互斥, 崩溃日志写入 %APPDATA%\\ScreenshotFloat\\error.log
 """
@@ -13,6 +13,7 @@ import ctypes
 import json
 import math
 import os
+import queue
 import sys
 import threading
 import time
@@ -22,6 +23,11 @@ import winreg
 from ctypes import wintypes
 from io import BytesIO
 from tkinter import filedialog, messagebox, ttk
+
+try:
+    import ocr_engine
+except Exception:                       # noqa: BLE001  缺少 winrt 时降级为"功能不可用"
+    ocr_engine = None
 
 # ---- Windows 高 DPI 适配, 保证截取坐标与实际像素一致 ----
 if sys.platform == "win32":
@@ -164,6 +170,30 @@ def copy_image_to_clipboard(img: Image.Image) -> bool:
     finally:
         win32clipboard.CloseClipboard()
     return True
+
+
+def copy_text_to_clipboard(text: str, fallback_widget=None) -> bool:
+    """优先写系统剪贴板(退出程序后仍有效), 失败则退回 Tk 剪贴板。"""
+    try:
+        import win32clipboard
+        win32clipboard.OpenClipboard()
+        try:
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32clipboard.CF_UNICODETEXT, text)
+        finally:
+            win32clipboard.CloseClipboard()
+        return True
+    except Exception:                                  # noqa: BLE001
+        pass
+    if fallback_widget is not None:
+        try:
+            fallback_widget.clipboard_clear()
+            fallback_widget.clipboard_append(text)
+            fallback_widget.update()
+            return True
+        except Exception:                              # noqa: BLE001
+            pass
+    return False
 
 
 # ============================ 标注渲染 (PIL 导出) ============================
@@ -876,6 +906,7 @@ class FloatImage:
     def _on_menu(self, e):
         menu = tk.Menu(self.top, tearoff=0)
         menu.add_command(label="编辑此贴图", command=lambda: self.app.open_float_editor(self))
+        menu.add_command(label="提取文字", command=lambda: self.app.extract_text(self))
         menu.add_command(label="恢复原始大小 (100%)",
                          command=self._reset_zoom,
                          state="normal" if abs(self.scale - 1.0) > 1e-6 else "disabled")
@@ -920,6 +951,140 @@ class FloatImage:
         try:
             self.top.destroy()
         except Exception:
+            pass
+
+
+# ============================ 文字提取窗口 ============================
+
+class TextResultWindow:
+    """识别结果窗口: 边识别边显示状态, 完成后自动全选并复制。"""
+
+    def __init__(self, app, img: Image.Image):
+        self.app = app
+        self.root = app.root
+        self.img = img
+        self._q = queue.Queue()
+        self._done = False
+
+        self.win = tk.Toplevel(self.root)
+        self.win.title(f"{APP_TITLE} - 提取文字")
+        self.win.configure(bg="white")
+        self.win.minsize(460, 300)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.win.bind("<Escape>", lambda e: self.close())
+
+        # 顶部状态条
+        head = tk.Frame(self.win, bg="white")
+        head.pack(fill="x", padx=14, pady=(12, 6))
+        tk.Label(head, text="识别结果", bg="white", fg="#1a1a1a",
+                 font=(UI_FONT, 11, "bold")).pack(side="left")
+        self.lbl_status = tk.Label(head, text="识别中…", bg="white", fg=ACCENT,
+                                   font=(UI_FONT, 9))
+        self.lbl_status.pack(side="right")
+
+        # 文本区
+        body = tk.Frame(self.win, bg="white")
+        body.pack(fill="both", expand=True, padx=14)
+        self.txt = tk.Text(body, wrap="word", bd=0, highlightthickness=1,
+                           highlightbackground="#e3e3e3", highlightcolor=ACCENT,
+                           font=(UI_FONT, 11), fg="#2C2C2A", bg="#fcfcfc",
+                           padx=10, pady=8, insertbackground="#2C2C2A")
+        bar = ttk.Scrollbar(body, orient="vertical", command=self.txt.yview)
+        self.txt.configure(yscrollcommand=bar.set)
+        self.txt.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        self.txt.insert("1.0", "正在识别…")
+        self.txt.configure(state="disabled")
+
+        # 底部按钮
+        foot = tk.Frame(self.win, bg="white")
+        foot.pack(fill="x", padx=14, pady=(8, 14))
+        tk.Label(foot, text="提示: 识别有误可直接在这里修改",
+                 bg="white", fg="#999999", font=(UI_FONT, 9)).pack(side="left")
+        self.btn_close = ttk.Button(foot, text="关闭", width=8, command=self.close)
+        self.btn_close.pack(side="right", padx=(6, 0))
+        self.btn_all = ttk.Button(foot, text="复制全部", width=10,
+                                  command=self._copy_all, state="disabled")
+        self.btn_all.pack(side="right")
+
+        self.win.update_idletasks()
+        w, h = 560, max(320, min(560, img.height + 200))
+        sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+        self.win.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(40, (sh - h) // 2)}")
+        self.win.attributes("-topmost", True)
+        self.win.focus_set()
+
+        threading.Thread(target=self._worker, daemon=True).start()
+        self.win.after(60, self._poll)
+
+    # ---- 后台识别 ----
+    def _worker(self):
+        try:
+            if ocr_engine is None:
+                raise RuntimeError("文字识别组件缺失，请重新下载完整版本。")
+            lines = ocr_engine.recognize(self.img)
+            self._q.put(("ok", lines))
+        except Exception as exc:                       # noqa: BLE001
+            self._q.put(("err", str(exc) or exc.__class__.__name__))
+
+    def _poll(self):
+        try:
+            kind, payload = self._q.get_nowait()
+        except queue.Empty:
+            if self.win.winfo_exists():
+                self.win.after(60, self._poll)
+            return
+        if not self.win.winfo_exists():
+            return
+        if kind == "err":
+            self._show_error(payload)
+        else:
+            self._show_lines(payload)
+
+    def _show_lines(self, lines):
+        self._done = True
+        text = "\n".join(lines)
+        self.txt.configure(state="normal")
+        self.txt.delete("1.0", "end")
+        if text:
+            self.txt.insert("1.0", text)
+        else:
+            self.txt.insert("1.0", "（没有识别到文字）\n\n"
+                                   "可以试试：把这块内容放大一点再截图，"
+                                   "或者确认它不是纯图片/图表。")
+        self.txt.configure(state="normal")
+        self.btn_all.configure(state="normal" if text else "disabled")
+        if text:
+            self.txt.tag_add("sel", "1.0", "end-1c")
+            self.txt.mark_set("insert", "1.0")
+            copied = copy_text_to_clipboard(text, self.win)
+            n_char = len(text.replace("\n", ""))
+            self.lbl_status.configure(
+                text=f"共 {len(lines)} 行 · {n_char} 字"
+                     + ("　已复制到剪贴板" if copied else ""),
+                fg=ACCENT if copied else "#999999")
+        else:
+            self.lbl_status.configure(text="未识别到文字", fg="#c0392b")
+        self.txt.focus_set()
+
+    def _show_error(self, msg):
+        self._done = True
+        self.txt.configure(state="normal")
+        self.txt.delete("1.0", "end")
+        self.txt.insert("1.0", msg)
+        self.lbl_status.configure(text="无法识别", fg="#c0392b")
+        self.btn_all.pack_forget()
+
+    # ---- 按钮 ----
+    def _copy_all(self):
+        text = self.txt.get("1.0", "end-1c")
+        if text and copy_text_to_clipboard(text, self.win):
+            self.lbl_status.configure(text="已复制到剪贴板", fg=ACCENT)
+
+    def close(self):
+        try:
+            self.win.destroy()
+        except Exception:                              # noqa: BLE001
             pass
 
 
@@ -1263,6 +1428,21 @@ class App:
             on_cancel=self._editor_cancel,
             annotations=f.annotations)
 
+    def extract_text(self, f: FloatImage):
+        """提取贴图上的文字 (含用户标注的文字, 与所见一致)。"""
+        img = f.original
+        if f.annotations:
+            try:
+                img = render_annotations(f.original, f.annotations)
+            except Exception:                          # noqa: BLE001
+                img = f.original
+        if ocr_engine is None:
+            messagebox.showwarning(
+                "提取文字",
+                "当前版本缺少文字识别组件（winrt），请重新下载完整版本。")
+            return
+        TextResultWindow(self, img)
+
     def _float_edited(self, f: FloatImage, img, annotations):
         self.editor = None
         f.apply_edit(img, annotations)
@@ -1320,8 +1500,26 @@ class App:
                 w1, h1 = f.top.winfo_width(), f.top.winfo_height()
                 _write_log(f"[selftest] zoom {w0}x{h0} -> {w1}x{h1} "
                            f"(broken out: {w1 > w0 and h1 > h0})")
+                # 文字提取: 打开窗口, 等识别线程回填结果
+                self._st_win = TextResultWindow(self, f.original)
+                self.root.after(1800, self._selftest_ocr_done)
+                return
         except Exception:
             _write_log("[selftest] EXC:\n" + traceback.format_exc())
+        self.root.after(200, self.quit)
+
+    def _selftest_ocr_done(self):
+        try:
+            w = getattr(self, "_st_win", None)
+            ok = bool(w and w.win.winfo_exists())
+            status = w.lbl_status.cget("text") if ok else ""
+            body = w.txt.get("1.0", "end-1c")[:50].replace("\n", "|") if ok else ""
+            _write_log(f"[selftest] text window alive={ok} status={status!r} "
+                       f"preview={body!r}")
+            if ok:
+                w.close()
+        except Exception:
+            _write_log("[selftest] text window EXC:\n" + traceback.format_exc())
         self.root.after(200, self.quit)
 
     def quit(self):
