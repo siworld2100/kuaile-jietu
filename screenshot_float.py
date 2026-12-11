@@ -1192,6 +1192,12 @@ class SettingsWindow:
                 pass
             self._hook = None
         self.capturing = None
+        # 窗口可能已被销毁(关闭设置时触发), 此时控件已不存在, 不要再去 configure
+        try:
+            if not self.win.winfo_exists():
+                return
+        except Exception:                              # noqa: BLE001
+            return
         self.btn_capture.configure(state="normal")
         self.btn_quit.configure(state="normal")
         if cancel:
@@ -1539,5 +1545,109 @@ class App:
         os._exit(0)
 
 
+def _msgbox(text: str, title: str, flags: int = 0x10):
+    """不依赖 tkinter 的兜底弹窗: Tk 都没起来时也能把原因告诉用户。"""
+    try:
+        ctypes.windll.user32.MessageBoxW(None, text, title, flags)
+    except Exception:                                  # noqa: BLE001
+        pass
+
+
+def diag_report() -> str:
+    """生成环境诊断报告, 供用户复制回传, 免去一轮轮猜。"""
+    import platform
+
+    out = []
+
+    def add(s=""):
+        out.append(str(s))
+
+    add("=== 快乐截图 诊断信息 ===")
+    add(f"时间     : {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    add(f"Windows  : {platform.platform()}")
+    try:
+        v = sys.getwindowsversion()
+        add(f"版本号   : {v.major}.{v.minor} build {v.build}")
+    except Exception:                                  # noqa: BLE001
+        pass
+    add(f"系统架构 : {platform.machine()}")
+    add(f"位数     : {'64' if sys.maxsize > 2 ** 32 else '32'} 位")
+    add(f"Python   : {sys.version.split()[0]}")
+    add(f"打包运行 : {bool(getattr(sys, 'frozen', False))}")
+    add(f"程序路径 : {sys.executable}")
+    add(f"解包目录 : {getattr(sys, '_MEIPASS', '(未打包, 源码运行)')}")
+    add("")
+
+    add("--- 文字识别 (OCR) ---")
+    add(f"ocr_engine 模块 : {'导入成功' if ocr_engine else '导入失败 ← 功能不可用'}")
+    if ocr_engine:
+        try:
+            langs = ocr_engine.languages()
+            add(f"系统语言包      : {langs if langs else '无 ← 需要安装中文识别包'}")
+        except Exception as exc:                       # noqa: BLE001
+            add(f"语言包读取失败  : {exc!r}")
+        try:
+            from PIL import ImageFont as _F
+            probe = Image.new("RGB", (360, 90), "white")
+            pd = ImageDraw.Draw(probe)
+            try:
+                pf = _F.truetype("msyh.ttc", 30)
+            except Exception:                          # noqa: BLE001
+                pf = _F.load_default()
+            pd.text((14, 24), "测试文字 123", font=pf, fill="black")
+            t0 = time.time()
+            got = ocr_engine.recognize(probe)
+            add(f"识别自测        : {got}  ({(time.time() - t0) * 1000:.0f}ms)")
+        except Exception:                              # noqa: BLE001
+            add("识别自测失败    :\n" + traceback.format_exc())
+    add("")
+
+    add("--- 依赖 ---")
+    for mod in ("PIL", "PIL.ImageTk", "pystray", "keyboard", "win32clipboard",
+                "winrt.windows.media.ocr"):
+        try:
+            __import__(mod)
+            add(f"{mod:24s} OK")
+        except Exception as exc:                       # noqa: BLE001
+            add(f"{mod:24s} 缺失 ({exc.__class__.__name__}: {exc})")
+    add("")
+
+    add("--- 最近日志 ---")
+    try:
+        with open(LOG_PATH, encoding="utf-8", errors="replace") as f:
+            tail = f.read()[-2000:]
+        add(tail.strip() or "(空)")
+    except Exception:                                  # noqa: BLE001
+        add("(没有日志文件)")
+    return "\n".join(out)
+
+
+def run_diag():
+    report = diag_report()
+    path = os.path.join(CONFIG_DIR, "diag.txt")
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(report)
+    except Exception:                                  # noqa: BLE001
+        path = "(保存失败)"
+    _msgbox(f"诊断信息已保存到：\n{path}\n\n请把这个文件发回给开发者。",
+            f"{APP_TITLE} - 诊断", 0x40)
+    try:
+        os.startfile(path)
+    except Exception:                                  # noqa: BLE001
+        pass
+
+
 if __name__ == "__main__":
-    App()
+    if "--diag" in sys.argv:
+        run_diag()
+        sys.exit(0)
+    try:
+        App()
+    except Exception:                                  # noqa: BLE001
+        detail = traceback.format_exc()
+        _write_log("[startup] " + detail)
+        _msgbox("程序启动失败，把下面的内容截图发回给开发者即可定位：\n\n"
+                + detail[-1400:], f"{APP_TITLE} - 启动失败", 0x10)
+        sys.exit(1)
